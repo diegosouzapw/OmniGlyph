@@ -15,7 +15,7 @@
 import { writeFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { dirname, join } from 'node:path';
-import { countImageTokens, generate, model, requireKey } from './client.mjs';
+import { countImageTokens, generate, model, requireKey, keyCount, activeKey } from './client.mjs';
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..', '..');
 const { renderTextToPngs, renderTextToPngsWithCharLimit } = await import(`${ROOT}/dist/core/render.js`);
@@ -47,6 +47,8 @@ async function recipeParts(bulk, question, { imageOnly = false } = {}) {
 }
 
 const results = { model: model(), n: N, at: new Date().toISOString(), suites: {} };
+const OUT = join(dirname(fileURLToPath(import.meta.url)), 'results', `receipt-${ONLY}-${results.at.replace(/[:.]/g, '-')}.json`);
+const saveResults = () => writeFileSync(OUT, JSON.stringify(results, null, 2));
 
 // ─── 1. BILLING SWEEP: our formula vs REAL countTokens across geometries ───
 async function billing() {
@@ -66,25 +68,28 @@ async function billing() {
     console.log(`  [billing] ${p.width}x${p.height}  formula=${pred}  real=${real}  (${(pred / real).toFixed(2)}x)`);
   }
   results.suites.billing = rows;
+  saveResults();
 }
 
 // ─── reading helper: run n samples, score with a checker ───
-async function readingSuite(name, makeCase, { imageOnly = false, maxOut = 4096 } = {}) {
-  let pass = 0; const detail = [];
-  for (let i = 0; i < N; i++) {
+async function readingSuite(name, makeCase, { imageOnly = false, maxOut = 4096, n = N } = {}) {
+  let pass = 0, errs = 0; const detail = [];
+  for (let i = 0; i < n; i++) {
     const { bulk, question, check } = makeCase(i);
-    const { parts, pages, dims } = await recipeParts(bulk, question, { imageOnly });
-    let ok = false, said = '', err = null;
+    let ok = false, said = '', err = null, pages = 0, dims = '';
     try {
-      const r = await generate(parts, { maxOutputTokens: maxOut });
+      const rp = await recipeParts(bulk, question, { imageOnly });
+      pages = rp.pages; dims = rp.dims;
+      const r = await generate(rp.parts, { maxOutputTokens: maxOut });
       said = r.text; ok = check(r.text);
-    } catch (e) { err = e.message; }
+    } catch (e) { err = e.message; errs++; }
     if (ok) pass++;
     detail.push({ i, ok, said: said.slice(0, 80), err, pages, dims });
     process.stdout.write(ok ? '.' : (err ? 'E' : 'x'));
+    results.suites[name] = { pass, n, errs, imageOnly, detail }; // incremental
+    saveResults();
   }
-  console.log(`\n  [${name}] ${pass}/${N}${imageOnly ? ' (image-only control)' : ''}`);
-  results.suites[name] = { pass, n: N, imageOnly, detail };
+  console.log(`\n  [${name}] ${pass}/${n}${errs ? ` (${errs} errored)` : ''}${imageOnly ? ' (image-only control)' : ''}  [key ${activeKey() + 1}/${keyCount()}]`);
   return pass;
 }
 
@@ -139,15 +144,16 @@ function noneCase() {
 }
 
 // ─── run ───
-console.log(`Gemini receipt — model=${model()} N=${N} suite=${ONLY} cols=${COLS} style=${JSON.stringify(STYLE)}`);
+console.log(`Gemini receipt — model=${model()} N=${N} suite=${ONLY} keys=${keyCount()} cols=${COLS} style=${JSON.stringify(STYLE)}`);
 if (ONLY === 'all' || ONLY === 'billing') await billing();
-if (ONLY === 'all' || ONLY === 'hex') { await readingSuite('hex_prod', hexCase); await readingSuite('hex_imageonly', hexCase, { imageOnly: true }); }
+// image-only is a KNOWN-FAIL control (proves the fact-sheet is load-bearing) —
+// a handful of samples suffices; don't spend the RPM budget on 0/N.
+if (ONLY === 'all' || ONLY === 'hex') { await readingSuite('hex_prod', hexCase); await readingSuite('hex_imageonly', hexCase, { imageOnly: true, n: Math.min(N, 4) }); }
 if (ONLY === 'all' || ONLY === 'arith') await readingSuite('arith', arithCase);
 if (ONLY === 'all' || ONLY === 'gist') await readingSuite('gist', gistCase);
 if (ONLY === 'all' || ONLY === 'state') await readingSuite('state', stateCase);
 if (ONLY === 'all' || ONLY === 'nonestated') await readingSuite('none_stated', noneCase);
 
-const out = join(dirname(fileURLToPath(import.meta.url)), 'results', `receipt-${ONLY}-${results.at.replace(/[:.]/g, '-')}.json`);
-writeFileSync(out, JSON.stringify(results, null, 2));
-console.log(`\nwrote ${out}`);
+saveResults();
+console.log(`\nwrote ${OUT}`);
 console.log('SUMMARY', JSON.stringify(Object.fromEntries(Object.entries(results.suites).map(([k, v]) => [k, Array.isArray(v) ? 'sweep' : `${v.pass}/${v.n}`])), null, 0));
